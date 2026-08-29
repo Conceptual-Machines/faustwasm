@@ -2,6 +2,7 @@ import type { FaustAudioWorkletProcessorCommunicator } from './FaustAudioWorklet
 import type FaustWasmInstantiator from './FaustWasmInstantiator';
 import type {
     FaustBaseWebAudioDsp,
+    FaustTimedEvent,
     FaustWebAudioDspVoice,
     FaustMonoWebAudioDsp,
     FaustPolyWebAudioDsp
@@ -17,6 +18,16 @@ import type {
     AudioWorkletGlobalScope as WamAudioWorkletGlobalScope,
     WamParamMgrSDKBaseModuleScope
 } from '@webaudiomodules/sdk-parammgr';
+
+/**
+ * When a port message should take effect. Neither field means on arrival.
+ */
+export interface FaustMessageTime {
+    /** AudioContext seconds, as passed to `AudioParam.setValueAtTime` */
+    time?: number;
+    /** The same instant in samples since the context started */
+    frame?: number;
+}
 
 /**
  * Injected in the string to be compiled on AudioWorkletProcessor side
@@ -83,6 +94,32 @@ const getFaustAudioWorkletProcessor = <Poly extends boolean = false>(
     const { registerProcessor, AudioWorkletProcessor, sampleRate } =
         globalThis as unknown as AudioWorkletGlobalScope;
 
+    // Read at call time: `currentFrame` advances every `process` call.
+    const audioClock = globalThis as unknown as AudioWorkletGlobalScope;
+
+    // The render quantum, and the buffer size the DSPs are constructed with.
+    const kBlockSize = 128;
+
+    /**
+     * A timed event, plus `seq` to order events sharing a frame: automation
+     * first, then sensors, then messages in the order the queue yields them.
+     */
+    type FaustTimedEventSeq = FaustTimedEvent & { seq: number };
+
+    const kFromAutomation = -2;
+    const kFromSensors = -1;
+
+    /** Replaces the `apply` of a cancelled event. */
+    const kCancelled = () => {};
+
+    /**
+     * A control changing more than `kRampChanges` times in a block is treated
+     * as a ramp and followed every `kRampStride` changes, plus the value it
+     * ends the block on. Below that, every change is applied on its frame.
+     */
+    const kRampChanges = 16;
+    const kRampStride = 16;
+
     const {
         FaustBaseWebAudioDsp,
         FaustWasmInstantiator,
@@ -141,6 +178,23 @@ const getFaustAudioWorkletProcessor = <Poly extends boolean = false>(
             : FaustMonoWebAudioDsp;
 
         protected paramValuesCache: Record<string, number> = {};
+
+        /**
+         * Port messages waiting for the block they were timestamped for,
+         * sorted by frame and then by arrival.
+         */
+        protected fEventQueue: FaustTimedEventSeq[] = [];
+        protected fEventSeq = 0;
+
+        /**
+         * The events of the block about to be rendered. Refilled in place.
+         */
+        protected fBlockEvents: FaustTimedEventSeq[] = [];
+
+        /**
+         * Scratch space for the frames one control's automation changed on.
+         */
+        protected fChangedFrames: number[] = [];
 
         protected wamInfo?: { moduleId: string; instanceId: string };
         protected fCommunicator: FaustAudioWorkletProcessorCommunicator;
@@ -222,9 +276,192 @@ const getFaustAudioWorkletProcessor = <Poly extends boolean = false>(
             if (!paramMgrProcessor) return;
             if (paramMgrProcessor.handleEvent) return;
             paramMgrProcessor.handleEvent = (event) => {
+                // A WamEvent's `time` is AudioContext seconds, so it goes
+                // through the same queue as a timestamped port message.
                 if (event.type === 'wam-midi')
-                    this.midiMessage(event.data.bytes);
+                    this.atTime(event, () =>
+                        this.midiMessage(event.data.bytes)
+                    );
             };
+        }
+
+        /**
+         * Read a message's timestamp as a whole frame on the audio clock.
+         *
+         * @returns the frame, rounded, or null if the message carries no
+         * usable timestamp -- meaning apply it now. Non-finite values are
+         * rejected.
+         */
+        protected messageFrame(msg: FaustMessageTime): number | null {
+            const frame = Number.isFinite(msg.frame as number)
+                ? (msg.frame as number)
+                : Number.isFinite(msg.time as number)
+                  ? (msg.time as number) * sampleRate
+                  : null;
+            return frame === null ? null : Math.round(frame);
+        }
+
+        /**
+         * Apply `apply` now, or queue it for the frame `msg` is timestamped
+         * for.
+         *
+         * A queued `apply` runs inside `process`, so a throw from one is
+         * caught and logged rather than left to reach the processor.
+         */
+        protected atTime(msg: FaustMessageTime, apply: () => void) {
+            const frame = this.messageFrame(msg);
+            if (frame === null) {
+                apply();
+                return;
+            }
+            const event = {
+                frame,
+                seq: this.fEventSeq++,
+                apply: () => {
+                    try {
+                        apply();
+                    } catch (error) {
+                        console.error(
+                            `Faust: a message timed for frame ${frame} threw and was dropped`,
+                            error
+                        );
+                    }
+                }
+            };
+            // Insert from the back: messages usually arrive in time order.
+            let i = this.fEventQueue.length;
+            while (i > 0 && this.fEventQueue[i - 1].frame > frame) i--;
+            this.fEventQueue.splice(i, 0, event);
+        }
+
+        /**
+         * Cancel every message scheduled and not yet applied: the queue, and
+         * the messages remaining in the block being rendered.
+         *
+         * Automation and sensor events are left alone.
+         */
+        protected flushEvents() {
+            this.fEventQueue.length = 0;
+            for (const event of this.fBlockEvents) {
+                if (event.seq >= 0) event.apply = kCancelled;
+            }
+        }
+
+        /**
+         * Whether a controller number silences the instrument: 120 all sound
+         * off, 123 all notes off. The two `FaustPolyWebAudioDsp.ctrlChange`
+         * treats as all-notes-off.
+         */
+        protected isPanic(ctrl: number) {
+            return ctrl === 120 || ctrl === 123;
+        }
+
+        /**
+         * Append one control's automation for the block to `events`, one
+         * event per change.
+         *
+         * A control that holds through the block arrives as a single value and
+         * yields an event only if it differs from the cached one. A control
+         * that changes more than `kRampChanges` times is followed coarsely;
+         * see the constants.
+         */
+        protected collectAutomation(
+            path: string,
+            automation: Float32Array,
+            events: FaustTimedEventSeq[]
+        ) {
+            const changes = this.fChangedFrames;
+            changes.length = 0;
+            let last = this.paramValuesCache[path];
+            for (let i = 0; i < automation.length; i++) {
+                if (automation[i] === last) continue;
+                last = automation[i];
+                changes.push(i);
+            }
+            if (changes.length === 0) return;
+            const stride = changes.length > kRampChanges ? kRampStride : 1;
+            for (let n = 0; n < changes.length; n += stride) {
+                const frame = changes[n];
+                events.push(this.paramEvent(path, automation[frame], frame));
+            }
+            // Always write the value the block ends on: it is what the next
+            // block compares against.
+            const lastChange = changes.length - 1;
+            if (lastChange % stride) {
+                const frame = changes[lastChange];
+                events.push(this.paramEvent(path, automation[frame], frame));
+            }
+        }
+
+        protected paramEvent(
+            path: string,
+            value: number,
+            frame: number
+        ): FaustTimedEventSeq {
+            return {
+                frame,
+                seq: kFromAutomation,
+                apply: () => this.setParamValue(path, value)
+            };
+        }
+
+        /**
+         * Everything due inside the block starting at frame `start`:
+         * AudioParam automation, new sensor readings, and the port messages
+         * timestamped for a frame inside it.
+         *
+         * @returns the events, sorted by frame and then by source
+         */
+        protected collectEvents(
+            parameters: { [key: string]: Float32Array },
+            start: number
+        ) {
+            const events = this.fBlockEvents;
+            events.length = 0;
+            for (const path in parameters) {
+                this.collectAutomation(path, parameters[path], events);
+            }
+            // At frame 0, ranked after the automation, so a control that is
+            // both an AudioParam and mapped to an axis takes the sensor's
+            // value into the block.
+            if (this.fCommunicator.getNewAccDataAvailable()) {
+                const acc = this.fCommunicator.getAcc();
+                if (acc) {
+                    this.fCommunicator.setNewAccDataAvailable(false);
+                    const { invert, ...data } = acc;
+                    events.push({
+                        frame: 0,
+                        seq: kFromSensors,
+                        apply: () => this.propagateAcc(data, invert)
+                    });
+                }
+            }
+            if (this.fCommunicator.getNewGyrDataAvailable()) {
+                const gyr = this.fCommunicator.getGyr();
+                if (gyr) {
+                    this.fCommunicator.setNewGyrDataAvailable(false);
+                    events.push({
+                        frame: 0,
+                        seq: kFromSensors,
+                        apply: () => this.propagateGyr(gyr)
+                    });
+                }
+            }
+            const end = start + kBlockSize;
+            let ordinal = 0;
+            while (this.fEventQueue.length && this.fEventQueue[0].frame < end) {
+                const event = this.fEventQueue.shift() as FaustTimedEventSeq;
+                // A message whose block has passed is applied at the top of
+                // this one. Several collapse onto frame 0, so they are
+                // renumbered in queue order, which is time order.
+                event.frame = Math.max(0, event.frame - start);
+                event.seq = ordinal++;
+                events.push(event);
+            }
+            if (events.length > 1) {
+                events.sort((a, b) => a.frame - b.frame || a.seq - b.seq);
+            }
+            return events;
         }
 
         process(
@@ -232,31 +469,12 @@ const getFaustAudioWorkletProcessor = <Poly extends boolean = false>(
             outputs: Float32Array[][],
             parameters: { [key: string]: Float32Array }
         ) {
-            // Update controls (possibly needed for sample accurate control)
-            for (const path in parameters) {
-                const [paramValue] = parameters[path];
-                if (paramValue !== this.paramValuesCache[path]) {
-                    // Set value and update the cache
-                    this.setParamValue(path, paramValue);
-                }
-            }
-            if (this.fCommunicator.getNewAccDataAvailable()) {
-                const acc = this.fCommunicator.getAcc();
-                if (acc) {
-                    this.fCommunicator.setNewAccDataAvailable(false);
-                    const { invert, ...data } = acc;
-                    this.propagateAcc(data, invert);
-                }
-            }
-            if (this.fCommunicator.getNewGyrDataAvailable()) {
-                const gyr = this.fCommunicator.getGyr();
-                if (gyr) {
-                    this.fCommunicator.setNewGyrDataAvailable(false);
-                    this.propagateGyr(gyr);
-                }
-            }
-
-            return this.fDSPCode.compute(inputs[0], outputs[0]);
+            // Controls, each on the frame it was scheduled for
+            const events = this.collectEvents(
+                parameters,
+                audioClock.currentFrame
+            );
+            return this.fDSPCode.compute(inputs[0], outputs[0], events);
         }
 
         protected handleMessageAux(e: MessageEvent) {
@@ -266,29 +484,48 @@ const getFaustAudioWorkletProcessor = <Poly extends boolean = false>(
             switch (msg.type) {
                 // Generic MIDI message
                 case 'midi': {
-                    this.midiMessage(msg.data);
+                    this.atTime(msg, () => {
+                        // A panic as raw bytes, same as the typed case below
+                        if (
+                            msg.data[0] >> 4 === 11 &&
+                            this.isPanic(msg.data[1])
+                        )
+                            this.flushEvents();
+                        this.midiMessage(msg.data);
+                    });
                     break;
                 }
                 // Typed MIDI message
                 case 'ctrlChange': {
-                    this.ctrlChange(msg.data[0], msg.data[1], msg.data[2]);
+                    this.atTime(msg, () => {
+                        if (this.isPanic(msg.data[1])) this.flushEvents();
+                        this.ctrlChange(msg.data[0], msg.data[1], msg.data[2]);
+                    });
                     break;
                 }
                 case 'pitchWheel': {
-                    this.pitchWheel(msg.data[0], msg.data[1]);
+                    this.atTime(msg, () =>
+                        this.pitchWheel(msg.data[0], msg.data[1])
+                    );
                     break;
                 }
                 case 'keyOn': {
-                    this.keyOn(msg.data[0], msg.data[1], msg.data[2]);
+                    this.atTime(msg, () =>
+                        this.keyOn(msg.data[0], msg.data[1], msg.data[2])
+                    );
                     break;
                 }
                 case 'keyOff': {
-                    this.keyOff(msg.data[0], msg.data[1], msg.data[2]);
+                    this.atTime(msg, () =>
+                        this.keyOff(msg.data[0], msg.data[1], msg.data[2])
+                    );
                     break;
                 }
                 // Generic data message
                 case 'param': {
-                    this.setParamValue(msg.data.path, msg.data.value);
+                    this.atTime(msg, () =>
+                        this.setParamValue(msg.data.path, msg.data.value)
+                    );
                     break;
                 }
                 // Plot handler set on demand
@@ -320,6 +557,8 @@ const getFaustAudioWorkletProcessor = <Poly extends boolean = false>(
                     break;
                 }
                 case 'instanceClear': {
+                    // Queued notes would put back the state being cleared.
+                    this.flushEvents();
                     this.fDSPCode.instanceClear();
                     break;
                 }
@@ -336,10 +575,13 @@ const getFaustAudioWorkletProcessor = <Poly extends boolean = false>(
                     break;
                 }
                 case 'stop': {
+                    // What was scheduled belongs to the stretch being stopped.
+                    this.flushEvents();
                     this.fDSPCode.stop();
                     break;
                 }
                 case 'destroy': {
+                    this.flushEvents();
                     this.port.close();
                     this.fDSPCode.destroy();
                     break;
@@ -496,20 +738,10 @@ const getFaustAudioWorkletProcessor = <Poly extends boolean = false>(
             else super.midiMessage(data);
         }
 
+        // Binds `this` for the port listener. The base switch routes 'keyOn'
+        // and 'keyOff' through the overrides below.
         protected handleMessageAux = (e: MessageEvent) => {
-            // use arrow function for binding
-            const msg = e.data;
-            switch (msg.type) {
-                case 'keyOn':
-                    this.keyOn(msg.data[0], msg.data[1], msg.data[2]);
-                    break;
-                case 'keyOff':
-                    this.keyOff(msg.data[0], msg.data[1], msg.data[2]);
-                    break;
-                default:
-                    super.handleMessageAux(e);
-                    break;
-            }
+            super.handleMessageAux(e);
         };
 
         // Public API

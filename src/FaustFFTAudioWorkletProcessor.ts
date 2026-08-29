@@ -69,6 +69,12 @@ const getFaustFFTAudioWorkletProcessor = (
     const { registerProcessor, AudioWorkletProcessor, sampleRate } =
         globalThis as unknown as AudioWorkletGlobalScope;
 
+    // Read at call time: `currentFrame` advances every `process` call.
+    const audioClock = globalThis as unknown as AudioWorkletGlobalScope;
+
+    /** The render quantum, fixed by the Web Audio API. */
+    const kBlockSize = 128;
+
     const {
         FaustBaseWebAudioDsp,
         FaustWasmInstantiator,
@@ -179,6 +185,22 @@ const getFaustFFTAudioWorkletProcessor = (
         protected fDSPCode: FaustMonoWebAudioDsp;
 
         protected paramValuesCache: Record<string, number> = {};
+
+        /**
+         * Port messages waiting for the block they were timestamped for.
+         *
+         * Applied at the top of that block, not on its exact sample: this
+         * processor hands its DSP whole frames of spectrum, so a control write
+         * partway through one has no meaning.
+         *
+         * A `param` message resolves one block later again, because the
+         * `[0]`-against-cache sync below reads the AudioParam at the start of
+         * the block and writes the pre-`time` value back over it.
+         */
+        protected fEventQueue: {
+            frame: number;
+            apply: () => void;
+        }[] = [];
 
         protected wamInfo?: { moduleId: string; instanceId: string };
         protected communicator: FaustAudioWorkletProcessorCommunicator;
@@ -322,8 +344,12 @@ const getFaustFFTAudioWorkletProcessor = (
             if (!paramMgrProcessor) return;
             if (paramMgrProcessor.handleEvent) return;
             paramMgrProcessor.handleEvent = (event) => {
+                // A WamEvent's `time` is AudioContext seconds, so it goes
+                // through the same queue as a timestamped port message.
                 if (event.type === 'wam-midi')
-                    this.midiMessage(event.data.bytes);
+                    this.atTime(event, () =>
+                        this.midiMessage(event.data.bytes)
+                    );
             };
         }
 
@@ -486,6 +512,9 @@ const getFaustFFTAudioWorkletProcessor = (
 
             if (!this.fDSPCode) return true;
 
+            // Anything timed for this block, before its own values are read.
+            this.applyDueEvents(audioClock.currentFrame);
+
             for (const path in parameters) {
                 if (fftParamKeywords.find((k) => `/${path}`.endsWith(k)))
                     continue;
@@ -569,6 +598,65 @@ const getFaustFFTAudioWorkletProcessor = (
             return true;
         }
 
+        /**
+         * Read a message's timestamp as a whole frame on the audio clock.
+         *
+         * @returns the frame, rounded, or null if the message carries no
+         * usable timestamp -- meaning apply it now. Non-finite values are
+         * rejected.
+         */
+        protected messageFrame(msg: {
+            time?: number;
+            frame?: number;
+        }): number | null {
+            const frame = Number.isFinite(msg.frame as number)
+                ? (msg.frame as number)
+                : Number.isFinite(msg.time as number)
+                  ? (msg.time as number) * sampleRate
+                  : null;
+            return frame === null ? null : Math.round(frame);
+        }
+
+        /**
+         * Apply `apply` now, or at the top of the block containing the frame
+         * `msg` is timestamped for.
+         *
+         * A queued `apply` runs inside `process`, so a throw from one is
+         * caught and logged rather than left to reach the processor.
+         */
+        protected atTime(
+            msg: { time?: number; frame?: number },
+            apply: () => void
+        ) {
+            const frame = this.messageFrame(msg);
+            if (frame === null) {
+                apply();
+                return;
+            }
+            const guarded = () => {
+                try {
+                    apply();
+                } catch (error) {
+                    console.error(
+                        `Faust: a message timed for frame ${frame} threw and was dropped`,
+                        error
+                    );
+                }
+            };
+            let i = this.fEventQueue.length;
+            while (i > 0 && this.fEventQueue[i - 1].frame > frame) i--;
+            this.fEventQueue.splice(i, 0, { frame, apply: guarded });
+        }
+
+        /** Apply everything due by the end of the block starting at `start`. */
+        protected applyDueEvents(start: number) {
+            const end = start + kBlockSize;
+            while (this.fEventQueue.length && this.fEventQueue[0].frame < end) {
+                // A message whose block has passed is applied here.
+                this.fEventQueue.shift()!.apply();
+            }
+        }
+
         protected handleMessageAux = (e: MessageEvent) => {
             // use arrow function for binding
             const msg = e.data;
@@ -576,18 +664,24 @@ const getFaustFFTAudioWorkletProcessor = (
             switch (msg.type) {
                 // Generic MIDI message
                 case 'midi':
-                    this.midiMessage(msg.data);
+                    this.atTime(msg, () => this.midiMessage(msg.data));
                     break;
                 // Typed MIDI message
                 case 'ctrlChange':
-                    this.ctrlChange(msg.data[0], msg.data[1], msg.data[2]);
+                    this.atTime(msg, () =>
+                        this.ctrlChange(msg.data[0], msg.data[1], msg.data[2])
+                    );
                     break;
                 case 'pitchWheel':
-                    this.pitchWheel(msg.data[0], msg.data[1]);
+                    this.atTime(msg, () =>
+                        this.pitchWheel(msg.data[0], msg.data[1])
+                    );
                     break;
                 // Generic data message
                 case 'param':
-                    this.setParamValue(msg.data.path, msg.data.value);
+                    this.atTime(msg, () =>
+                        this.setParamValue(msg.data.path, msg.data.value)
+                    );
                     break;
                 // Plot handler set on demand
                 case 'setPlotHandler': {
@@ -610,10 +704,12 @@ const getFaustFFTAudioWorkletProcessor = (
                     break;
                 }
                 case 'stop': {
+                    this.fEventQueue.length = 0;
                     this.fDSPCode?.stop();
                     break;
                 }
                 case 'destroy': {
+                    this.fEventQueue.length = 0;
                     this.port.close();
                     this.destroy();
                     break;

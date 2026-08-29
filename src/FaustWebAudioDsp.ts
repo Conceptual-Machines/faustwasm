@@ -29,6 +29,19 @@ export type PlotHandler = (
 ) => void;
 export type MetadataHandler = (key: string, value: string) => void;
 
+/**
+ * A control write to perform at a given frame of the block being rendered.
+ *
+ * Passed to `compute` as a list sorted by frame. Frames outside the block are
+ * clamped into it.
+ */
+export interface FaustTimedEvent {
+    /** Frame offset from the start of the block, 0 <= frame < bufferSize */
+    frame: number;
+    /** Performed just before the slice starting at `frame` is rendered */
+    apply: () => void;
+}
+
 // Implementation API
 export type UIHandler = (item: FaustUIItem) => void;
 
@@ -540,8 +553,15 @@ export interface IFaustBaseWebAudioDsp {
      *
      * @param inputs - the input audio buffers
      * @param outputs - the output audio buffers
+     * @param events - control writes due inside this block, sorted by frame.
+     * The block is rendered in slices around them, so each one takes effect on
+     * the frame it was timestamped for instead of at the start of the block.
      */
-    compute(inputs: Float32Array[], outputs: Float32Array[]): boolean;
+    compute(
+        inputs: Float32Array[],
+        outputs: Float32Array[],
+        events?: FaustTimedEvent[]
+    ): boolean;
 
     /**
      * Give a handler to be called on 'declare key value' kind of metadata.
@@ -720,8 +740,20 @@ export interface IFaustBaseWebAudioDsp {
 }
 
 export type IFaustMonoWebAudioDsp = IFaustBaseWebAudioDsp;
+
+/**
+ * A node's controls, each taking an optional `time` in AudioContext seconds.
+ *
+ * An AudioWorklet node applies the control on that exact sample. A
+ * ScriptProcessor node (`sp: true`) accepts `time` and ignores it.
+ */
 export interface IFaustMonoWebAudioNode
-    extends IFaustMonoWebAudioDsp, AudioNode {}
+    extends IFaustMonoWebAudioDsp, AudioNode {
+    midiMessage(data: number[] | Uint8Array, time?: number): void;
+    ctrlChange(chan: number, ctrl: number, value: number, time?: number): void;
+    pitchWheel(chan: number, value: number, time?: number): void;
+    setParamValue(path: string, value: number, time?: number): void;
+}
 
 export interface IFaustPolyWebAudioDsp extends IFaustBaseWebAudioDsp {
     /**
@@ -749,8 +781,26 @@ export interface IFaustPolyWebAudioDsp extends IFaustBaseWebAudioDsp {
      */
     allNotesOff(hard: boolean): void;
 }
+/** As `IFaustMonoWebAudioNode`, with the notes timestamped too. */
 export interface IFaustPolyWebAudioNode
-    extends IFaustPolyWebAudioDsp, AudioNode {}
+    extends IFaustPolyWebAudioDsp, AudioNode {
+    midiMessage(data: number[] | Uint8Array, time?: number): void;
+    ctrlChange(chan: number, ctrl: number, value: number, time?: number): void;
+    pitchWheel(chan: number, value: number, time?: number): void;
+    setParamValue(path: string, value: number, time?: number): void;
+    keyOn(
+        channel: number,
+        pitch: number,
+        velocity: number,
+        time?: number
+    ): void;
+    keyOff(
+        channel: number,
+        pitch: number,
+        velocity: number,
+        time?: number
+    ): void;
+}
 
 export class FaustBaseWebAudioDsp implements IFaustBaseWebAudioDsp {
     protected fOutputHandler: OutputParamHandler | null = null;
@@ -785,6 +835,14 @@ export class FaustBaseWebAudioDsp implements IFaustBaseWebAudioDsp {
     // Buffers in wasm memory
     protected fAudioInputs!: number;
     protected fAudioOutputs!: number;
+
+    /**
+     * Block-start address of every wasm audio channel, and the heap view
+     * holding the pointer tables. `setBufferOffset` offsets from these.
+     */
+    protected fInBase: number[] = [];
+    protected fOutBase: number[] = [];
+    protected fHEAP32!: Int32Array;
 
     protected fBufferSize: number;
     protected fPtrSize: number;
@@ -1006,6 +1064,65 @@ export class FaustBaseWebAudioDsp implements IFaustBaseWebAudioDsp {
         this.fSoundfileBuffers = soundfiles;
         this.fAcc = { x: [], y: [], z: [] };
         this.fGyr = { x: [], y: [], z: [] };
+    }
+
+    /**
+     * Render a block in slices, applying each event at its frame.
+     *
+     * Calls `render(offset, count)` for the audio between events. With no
+     * events the block is rendered as one slice.
+     *
+     * @param events - sorted by frame; frames are clamped into the block
+     * @param render - renders `count` frames starting at `offset`
+     */
+    protected renderBlock(
+        events: FaustTimedEvent[] | undefined,
+        render: (offset: number, count: number) => void
+    ) {
+        if (!events || events.length === 0) {
+            render(0, this.fBufferSize);
+            return;
+        }
+        let frame = 0;
+        for (let i = 0; i < events.length; i++) {
+            const event = events[i];
+            // Clamp: a frame past the end of the block would give wasm a
+            // count that runs off the end of the channel.
+            const at = Math.min(Math.max(event.frame, 0), this.fBufferSize);
+            // Two events on one frame leave an empty slice between them.
+            if (at > frame) {
+                render(frame, at - frame);
+                frame = at;
+            }
+            event.apply();
+        }
+        if (frame < this.fBufferSize) {
+            render(frame, this.fBufferSize - frame);
+        }
+    }
+
+    /**
+     * Apply every event without rendering any audio.
+     *
+     * Used by `compute` on the blocks it returns early from, so that a block
+     * which is not rendered still takes its control writes.
+     */
+    protected applyEvents(events?: FaustTimedEvent[]) {
+        if (!events) return;
+        for (let i = 0; i < events.length; i++) events[i].apply();
+    }
+
+    /** Point the wasm channel tables at frame `offset` of the block. */
+    protected setBufferOffset(offset: number) {
+        const bytes = offset * this.fSampleSize;
+        for (let chan = 0; chan < this.fInBase.length; chan++) {
+            this.fHEAP32[(this.fAudioInputs >> 2) + chan] =
+                this.fInBase[chan] + bytes;
+        }
+        for (let chan = 0; chan < this.fOutBase.length; chan++) {
+            this.fHEAP32[(this.fAudioOutputs >> 2) + chan] =
+                this.fOutBase[chan] + bytes;
+        }
     }
 
     // Tools
@@ -1634,6 +1751,17 @@ export class FaustMonoWebAudioDsp
     private fDSP!: number;
     private fSampleRate: number;
 
+    /** Render `count` frames of this DSP, starting at frame `offset`. */
+    private fRenderSlice = (offset: number, count: number) => {
+        this.setBufferOffset(offset);
+        this.fInstance.api.compute(
+            this.fDSP,
+            count,
+            this.fAudioInputs,
+            this.fAudioOutputs
+        );
+    };
+
     constructor(
         instance: FaustMonoDspInstance,
         sampleRate: number,
@@ -1760,6 +1888,17 @@ export class FaustMonoWebAudioDsp
             }
         }
 
+        // Record where each channel starts, before any slice moves the tables.
+        this.fHEAP32 = HEAP32;
+        this.fInBase = [];
+        for (let chan = 0; chan < this.getNumInputs(); chan++) {
+            this.fInBase[chan] = HEAP32[(this.fAudioInputs >> 2) + chan];
+        }
+        this.fOutBase = [];
+        for (let chan = 0; chan < this.getNumOutputs(); chan++) {
+            this.fOutBase[chan] = HEAP32[(this.fAudioOutputs >> 2) + chan];
+        }
+
         return endMemory;
     }
 
@@ -1779,13 +1918,17 @@ export class FaustMonoWebAudioDsp
             | ((input: Float32Array[] | Float64Array[]) => any),
         output:
             | Float32Array[]
-            | ((output: Float32Array[] | Float64Array[]) => any)
+            | ((output: Float32Array[] | Float64Array[]) => any),
+        events?: FaustTimedEvent[]
     ) {
         // Check DSP state
         if (this.fDestroyed) return false;
 
         // Check Processing state: the node returns 'true' to stay in the graph, even if not processing
-        if (!this.fProcessing) return true;
+        if (!this.fProcessing) {
+            this.applyEvents(events);
+            return true;
+        }
 
         // Init memory again on first call (since WebAssembly.memory.grow() may have been called)
         if (this.fFirstCall) {
@@ -1803,6 +1946,7 @@ export class FaustMonoWebAudioDsp
                 (!input || !input[0] || input[0].length === 0)
             ) {
                 // console.log("Process input error");
+                this.applyEvents(events);
                 return true;
             }
 
@@ -1813,6 +1957,7 @@ export class FaustMonoWebAudioDsp
                 (!output || !output[0] || output[0].length === 0)
             ) {
                 // console.log("Process output error");
+                this.applyEvents(events);
                 return true;
             }
 
@@ -1831,13 +1976,8 @@ export class FaustMonoWebAudioDsp
         // Possibly call an externally given callback (for instance to synchronize playing a MIDIFile...)
         if (this.fComputeHandler) this.fComputeHandler(this.fBufferSize);
 
-        // Compute
-        this.fInstance.api.compute(
-            this.fDSP,
-            this.fBufferSize,
-            this.fAudioInputs,
-            this.fAudioOutputs
-        );
+        // Compute -- in slices around the events, if there are any
+        this.renderBlock(events, this.fRenderSlice);
 
         // Update bargraph
         this.updateOutputs();
@@ -2063,7 +2203,9 @@ export class FaustWebAudioDspVoice {
         $outputZero: number,
         $outputsHalf: number
     ) {
-        const size = bufferSize / 2;
+        // `>> 1` because `bufferSize` need not be even and wasm counts whole
+        // frames; the second half takes the remainder.
+        const size = bufferSize >> 1;
 
         // Reset envelops
         this.fGateLabel.forEach((index) =>
@@ -2077,7 +2219,7 @@ export class FaustWebAudioDspVoice {
         this.keyOn(this.fNextNote, this.fNextVel);
 
         // Compute on second half buffer
-        this.fAPI.compute(this.fDSP, size, $inputs, $outputsHalf);
+        this.fAPI.compute(this.fDSP, bufferSize - size, $inputs, $outputsHalf);
     }
 
     compute(bufferSize: number, $inputs: number, $outputs: number) {
@@ -2101,8 +2243,108 @@ export class FaustPolyWebAudioDsp
     private fJSONEffect: FaustDspMeta | null;
     private fAudioMixing!: number;
     private fAudioMixingHalf!: number;
+    private fMixingBase: number[] = [];
     private fVoiceTable: FaustWebAudioDspVoice[];
     private fSampleRate: number;
+
+    /** Voices whose crossfade `renderStolenVoices` rendered for this block. */
+    private fStolen: FaustWebAudioDspVoice[] = [];
+
+    /**
+     * Render `count` frames starting at `offset`: every live voice into the
+     * sum, then the effect over it.
+     *
+     * Skips the voices in `fStolen`, which `renderStolenVoices` has already
+     * rendered for the whole block. `compute` clears the sum once per block
+     * rather than per slice.
+     *
+     * A voice that becomes `kLegatoVoice` partway through a block keeps
+     * playing its current note here, and crossfades at the top of the next
+     * block.
+     */
+    private fRenderSlice = (offset: number, count: number) => {
+        this.setBufferOffset(offset);
+        this.setMixingOffset(offset, count);
+        this.fVoiceTable.forEach((voice) => {
+            if (voice.fCurNote === FaustWebAudioDspVoice.kFreeVoice) return;
+            if (this.fStolen.length && this.fStolen.indexOf(voice) !== -1)
+                return;
+            // Compute current note
+            voice.compute(count, this.fAudioInputs, this.fAudioMixing);
+            // Mix it in result
+            const level = this.fInstance.mixerAPI.mixCheckVoice(
+                count,
+                this.getNumOutputs(),
+                this.fAudioMixing,
+                this.fAudioOutputs
+            );
+            // Keep the loudest level from any slice; `compute` decides
+            // whether a release has finished once the block is complete.
+            if (level > voice.fLevel) voice.fLevel = level;
+        });
+        if (this.fInstance.effectAPI)
+            this.fInstance.effectAPI.compute(
+                this.fEffect,
+                count,
+                this.fAudioOutputs,
+                this.fAudioOutputs
+            );
+    };
+
+    /**
+     * Render every `kLegatoVoice` across the whole block, crossfading from the
+     * note it is losing to the note it is taking over half the buffer.
+     *
+     * Runs before the block is sliced, and records the voices in `fStolen` so
+     * `fRenderSlice` skips them. Rendering whole keeps the crossfade half a
+     * block rather than half of whatever slice the voice fell in.
+     */
+    private renderStolenVoices() {
+        const stolen = this.fStolen;
+        stolen.length = 0;
+        this.fVoiceTable.forEach((voice) => {
+            if (voice.fCurNote !== FaustWebAudioDspVoice.kLegatoVoice) return;
+            stolen.push(voice);
+            // Play from current note and next note
+            voice.computeLegato(
+                this.fBufferSize,
+                this.fAudioInputs,
+                this.fAudioMixing,
+                this.fAudioMixingHalf
+            );
+            // FadeOut on first half buffer
+            this.fInstance.mixerAPI.fadeOut(
+                this.fBufferSize >> 1,
+                this.getNumOutputs(),
+                this.fAudioMixing
+            );
+            // Mix it in result
+            voice.fLevel = this.fInstance.mixerAPI.mixCheckVoice(
+                this.fBufferSize,
+                this.getNumOutputs(),
+                this.fAudioMixing,
+                this.fAudioOutputs
+            );
+        });
+    }
+
+    /**
+     * Point the mixing tables at frame `offset` of the block.
+     *
+     * `fAudioMixing` is where a voice renders before being summed into the
+     * output. `fAudioMixingHalf` is the crossfade split point, `count >> 1`
+     * frames further in, matching `computeLegato`.
+     */
+    private setMixingOffset(offset: number, count: number) {
+        const bytes = offset * this.fSampleSize;
+        const half = (offset + (count >> 1)) * this.fSampleSize;
+        for (let chan = 0; chan < this.fMixingBase.length; chan++) {
+            this.fHEAP32[(this.fAudioMixing >> 2) + chan] =
+                this.fMixingBase[chan] + bytes;
+            this.fHEAP32[(this.fAudioMixingHalf >> 2) + chan] =
+                this.fMixingBase[chan] + half;
+        }
+    }
 
     constructor(
         instance: FaustPolyDspInstance,
@@ -2285,6 +2527,19 @@ export class FaustPolyWebAudioDsp
             }
         }
 
+        // Record where each channel starts, before any slice moves the tables.
+        this.fHEAP32 = HEAP32;
+        this.fInBase = [];
+        for (let chan = 0; chan < this.getNumInputs(); chan++) {
+            this.fInBase[chan] = HEAP32[(this.fAudioInputs >> 2) + chan];
+        }
+        this.fOutBase = [];
+        this.fMixingBase = [];
+        for (let chan = 0; chan < this.getNumOutputs(); chan++) {
+            this.fOutBase[chan] = HEAP32[(this.fAudioOutputs >> 2) + chan];
+            this.fMixingBase[chan] = HEAP32[(this.fAudioMixing >> 2) + chan];
+        }
+
         return endMemory;
     }
 
@@ -2385,7 +2640,11 @@ export class FaustPolyWebAudioDsp
     }
 
     // Public API
-    compute(input: Float32Array[], output: Float32Array[]) {
+    compute(
+        input: Float32Array[],
+        output: Float32Array[],
+        events?: FaustTimedEvent[]
+    ) {
         // Check DSP state
         if (this.fDestroyed) return false;
 
@@ -2396,7 +2655,10 @@ export class FaustPolyWebAudioDsp
         }
 
         // Check Processing state: the node returns 'true' to stay in the graph, even if not processing
-        if (!this.fProcessing) return true;
+        if (!this.fProcessing) {
+            this.applyEvents(events);
+            return true;
+        }
 
         // Check inputs
         if (
@@ -2404,6 +2666,7 @@ export class FaustPolyWebAudioDsp
             (!input || !input[0] || input[0].length === 0)
         ) {
             // console.log("Process input error");
+            this.applyEvents(events);
             return true;
         }
 
@@ -2413,6 +2676,7 @@ export class FaustPolyWebAudioDsp
             (!output || !output[0] || output[0].length === 0)
         ) {
             // console.log("Process output error");
+            this.applyEvents(events);
             return true;
         }
 
@@ -2431,64 +2695,30 @@ export class FaustPolyWebAudioDsp
         // Possibly call an externally given callback (for instance to synchronize playing a MIDIFile...)
         if (this.fComputeHandler) this.fComputeHandler(this.fBufferSize);
 
-        // Compute
+        // Cleared once for the block, not per slice: the stolen voices below
+        // write across the whole of it.
+        this.setBufferOffset(0);
+        this.setMixingOffset(0, this.fBufferSize);
         this.fInstance.mixerAPI.clearOutput(
             this.fBufferSize,
             this.getNumOutputs(),
             this.fAudioOutputs
         );
+        this.fVoiceTable.forEach((voice) => (voice.fLevel = 0));
+        this.renderStolenVoices();
+
+        // Compute -- in slices around the events, if there are any
+        this.renderBlock(events, this.fRenderSlice);
+
+        // Free the releasing voices that stayed below the threshold.
         this.fVoiceTable.forEach((voice) => {
-            if (voice.fCurNote === FaustWebAudioDspVoice.kLegatoVoice) {
-                // Play from current note and next note
-                voice.computeLegato(
-                    this.fBufferSize,
-                    this.fAudioInputs,
-                    this.fAudioMixing,
-                    this.fAudioMixingHalf
-                );
-                // FadeOut on first half buffer
-                this.fInstance.mixerAPI.fadeOut(
-                    this.fBufferSize / 2,
-                    this.getNumOutputs(),
-                    this.fAudioMixing
-                );
-                // Mix it in result
-                voice.fLevel = this.fInstance.mixerAPI.mixCheckVoice(
-                    this.fBufferSize,
-                    this.getNumOutputs(),
-                    this.fAudioMixing,
-                    this.fAudioOutputs
-                );
-            } else if (voice.fCurNote !== FaustWebAudioDspVoice.kFreeVoice) {
-                // Compute current note
-                voice.compute(
-                    this.fBufferSize,
-                    this.fAudioInputs,
-                    this.fAudioMixing
-                );
-                // Mix it in result
-                voice.fLevel = this.fInstance.mixerAPI.mixCheckVoice(
-                    this.fBufferSize,
-                    this.getNumOutputs(),
-                    this.fAudioMixing,
-                    this.fAudioOutputs
-                );
-                // Check the level to possibly set the voice in kFreeVoice again
-                if (
-                    voice.fCurNote == FaustWebAudioDspVoice.kReleaseVoice &&
-                    voice.fLevel < FaustWebAudioDspVoice.VOICE_STOP_LEVEL
-                ) {
-                    voice.fCurNote = FaustWebAudioDspVoice.kFreeVoice;
-                }
+            if (
+                voice.fCurNote === FaustWebAudioDspVoice.kReleaseVoice &&
+                voice.fLevel < FaustWebAudioDspVoice.VOICE_STOP_LEVEL
+            ) {
+                voice.fCurNote = FaustWebAudioDspVoice.kFreeVoice;
             }
         });
-        if (this.fInstance.effectAPI)
-            this.fInstance.effectAPI.compute(
-                this.fEffect,
-                this.fBufferSize,
-                this.fAudioOutputs,
-                this.fAudioOutputs
-            );
 
         // Update bargraph
         this.updateOutputs();
